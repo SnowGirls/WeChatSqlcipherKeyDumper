@@ -17,11 +17,15 @@
 // and checking the recovered page header.  Only verified keys are emitted, so the
 // JSON never carries network-session keys.
 //
-// Output:   $HOME/tmp/wechat_db_keys.json   {"<salt>": "<key>", ..., "_account": "wxid_...", "_db_map": {"<salt>": ["db_storage/..."]}}
+// Output:   $HOME/tmp/wechat_db_keys.json   {"<salt>": "<key>", ..., "_account": "wxid_...", "_account_dir": "wxid_...", "_db_map": {"<salt>": ["<account>/db_storage/..."]}}
 //           $HOME/tmp/weixin-key-dumper.log  counts and lifecycle only, never key material
 //           $WX_DUMP_DIR/xwechat_files/     encrypted copies of every .db (+ wal/shm),
 //                                    so a downstream tool can read the copies
-//                                    despite TCC blocking direct container access
+//                                    despite TCC blocking direct container access;
+//                                    also mirrors <account>/business/emoticon and
+//                                    Documents/app_data/{login,net/kvcomm}
+//                                    (seed filenames) so the browser can decrypt
+//                                    emoji without Full Disk Access
 //
 // Under WeChat's app sandbox $HOME is the container Data directory, so the file
 // lands in ~/Library/Containers/com.tencent.xinWeChat/Data/tmp/.  The same bytes
@@ -55,6 +59,7 @@
 #include <unistd.h>
 
 #include "fishhook.h"
+#include "weixin-emoji-dumper.h"
 
 typedef struct sqlite3 sqlite3;
 typedef struct sqlite3_stmt sqlite3_stmt;
@@ -99,7 +104,7 @@ static char g_dumpdir[PATH_MAX];
 static char g_dump_warn[PATH_MAX];
 
 static void mkdir_p(const char *path);
-static void wlog(const char *fmt, ...);
+void wx_dumper_log(const char *fmt, ...);
 
 static unsigned char g_buf[CHUNK_BYTES + OVERLAP];
 
@@ -127,8 +132,9 @@ static void init_paths(void) {
     const char *rh = (pw && pw->pw_dir && *pw->pw_dir) ? pw->pw_dir : g_home;
     snprintf(g_realhome, sizeof g_realhome, "%s", rh);
 
+    // Fallback target: a dedicated subfolder so nothing scatters across ~/Downloads.
     char downloads[PATH_MAX];
-    snprintf(downloads, sizeof downloads, "%s/Downloads", rh);
+    snprintf(downloads, sizeof downloads, "%s/Downloads/wechat_dumper_out", rh);
 
     const char *dd = getenv("WX_DUMP_DIR");
     if (dd && *dd) {
@@ -139,8 +145,8 @@ static void init_paths(void) {
     }
 
     // The sandbox, not file mode bits, decides what this process may write, so
-    // probe from inside and fall back to ~/Downloads (granted by the app's
-    // downloads entitlement).  Keys still land under $HOME/tmp either way.
+    // probe from inside and fall back to ~/Downloads/wechat_dumper_out (granted
+    // by the app's downloads entitlement).  Keys still land under $HOME/tmp either way.
     if (!dir_writable(g_dumpdir)) {
         snprintf(g_dump_warn, sizeof g_dump_warn, "%s", g_dumpdir);
         mkdir_p(downloads);
@@ -154,9 +160,9 @@ static void init_paths(void) {
 
     if (g_dump_warn[0]) {
         if (strcmp(g_dump_warn, g_dumpdir) != 0)
-            wlog("warning: %s not writable, fell back to %s", g_dump_warn, g_dumpdir);
+            wx_dumper_log("warning: %s not writable, fell back to %s", g_dump_warn, g_dumpdir);
         else
-            wlog("warning: %s not writable; results only under $HOME/tmp", g_dump_warn);
+            wx_dumper_log("warning: %s not writable; results only under $HOME/tmp", g_dump_warn);
     }
 }
 
@@ -168,7 +174,7 @@ static void log_append(const char *path, const char *line) {
     fclose(f);
 }
 
-static void wlog(const char *fmt, ...) {
+void wx_dumper_log(const char *fmt, ...) {
     char ts[32];
     time_t t = time(NULL);
     struct tm tmv;
@@ -372,7 +378,7 @@ static void collect_db_salts(void) {
     char root[PATH_MAX];
     snprintf(root, sizeof root, "%s/Documents/xwechat_files", g_home);
     walk_dbs(root, 0);
-    wlog("db scan: %d salt(s) found", g_ndbsalt);
+    wx_dumper_log("db scan: %d salt(s) found", g_ndbsalt);
 }
 
 // The host shell is blocked by TCC from reading the container, but this process
@@ -380,8 +386,10 @@ static void collect_db_salts(void) {
 // WAL/SHM sidecars) into $WX_DUMP_DIR (default ~/Downloads because that is the
 // only sandbox-writable drop-off with the stock entitlements; pass WX_DUMP_DIR
 // to target the project out directory when the sandbox permits it).
-// Every .db discovered under xwechat_files/<account>/ is mirrored, preserving
-// the relative path (e.g. db_storage/message/message_0.db).
+// Every .db discovered under xwechat_files/ keeps its full relative path
+// (including the account dir, e.g. <account>/db_storage/message/message_0.db
+// or all_users/login/<wxid>/key_info.db), so the mirror has the same layout as
+// the WeChat Documents directory.
 
 static void mkdir_p(const char *path) {
     char tmp[PATH_MAX];
@@ -430,26 +438,6 @@ static long long copy_file(const char *src, const char *dst) {
     return total;
 }
 
-static void write_account_file(const char *root, const char *dbpath) {
-    const char *file = strstr(dbpath, "/xwechat_files/");
-    const char *storage = strstr(dbpath, "/db_storage/");
-    if (!file || !storage || storage <= file) return;
-    file += strlen("/xwechat_files/");
-    size_t n = (size_t)(storage - file);
-    if (n == 0 || n >= 256) return;
-    char acc[256];
-    memcpy(acc, file, n);
-    acc[n] = 0;
-    char f[PATH_MAX];
-    snprintf(f, sizeof f, "%s/.account", root);
-    FILE *fp = fopen(f, "w");
-    if (!fp) return;
-    fputs(acc, fp);
-    fputc('\n', fp);
-    fclose(fp);
-    wlog("db mirror: account=%s", acc);
-}
-
 static void mirror_all_dbs(void) {
     char root[PATH_MAX];
     snprintf(root, sizeof root, "%s/xwechat_files", g_dumpdir);
@@ -461,9 +449,7 @@ static void mirror_all_dbs(void) {
         const char *p = strstr(g_dbpath[i], "/xwechat_files/");
         if (!p) continue;
         p += strlen("/xwechat_files/");
-        const char *slash = strchr(p, '/');   // end of account directory
-        if (!slash || !slash[1]) continue;
-        const char *rel = slash + 1;          // db_storage/<dir>/<name>.db
+        const char *rel = p;                  // <account>/db_storage/... or all_users/login/...
 
         char dst[PATH_MAX];
         int n = snprintf(dst, sizeof dst, "%s/%s", root, rel);
@@ -484,17 +470,20 @@ static void mirror_all_dbs(void) {
             if (access(src, R_OK) != 0) continue;
             long long nb = copy_file(src, d);
             if (nb < 0)
-                wlog("db copy: %s%s failed", rel, sufs[s]);
+                wx_dumper_log("db copy: %s%s failed", rel, sufs[s]);
             else
                 total += nb;
         }
-        wlog("db copy: %s (%lld bytes incl. wal/shm)", rel, total);
-        write_account_file(root, g_dbpath[i]);
+        wx_dumper_log("db copy: %s (%lld bytes incl. wal/shm)", rel, total);
         copied++;
         grand += total;
     }
     pthread_mutex_unlock(&g_lock);
-    wlog("db mirror: %d db(s), %lld bytes total -> %s", copied, grand, root);
+
+    wx_mirror_emoji_caches(g_home, g_dumpdir,
+                           (const char (*)[PATH_MAX])g_dbpath, g_ndbsalt);
+
+    wx_dumper_log("db mirror: %d db(s), %lld bytes total -> %s", copied, grand, root);
 }
 
 // SQLCipher 4 page 1: salt(16) | AES-256-CBC ciphertext | iv(16) | hmac-sha512(64).
@@ -533,7 +522,7 @@ static int db_rel_path(const char *dbpath, char *out, size_t outn) {
     p += strlen("/xwechat_files/");
     const char *slash = strchr(p, '/');
     if (!slash || !slash[1]) return 0;
-    int n = snprintf(out, outn, "%s", slash + 1);
+    int n = snprintf(out, outn, "%s", p);   // keep <account>/ prefix
     return n > 0 && (size_t)n < outn;
 }
 
@@ -549,6 +538,49 @@ static int db_account(const char *dbpath, char *out, size_t outn) {
     memcpy(out, p, n);
     out[n] = 0;
     return 1;
+}
+
+// 账号最可靠的判据：app_data/login/<wxid> 与
+// xwechat_files/all_users/login/<wxid> 里同名目录的交集。
+// 两处 login 都由微信按当前登录账号写入，交集唯一即为账号；
+// 不唯一（多账号残留）或为空时返回 0，交给旧推导兜底。
+static int login_intersection_account(char *out, size_t outn) {
+    char appdir[PATH_MAX], alldir[PATH_MAX];
+    snprintf(appdir, sizeof appdir, "%s/Documents/app_data/login", g_home);
+    snprintf(alldir, sizeof alldir, "%s/Documents/xwechat_files/all_users/login", g_home);
+    DIR *a = opendir(appdir);
+    if (!a) return 0;
+    char found[256] = "";
+    int hits = 0;
+    struct dirent *e;
+    while ((e = readdir(a)) != NULL) {
+        if (strncmp(e->d_name, "wxid_", 5) != 0) continue;
+        char probe[PATH_MAX];
+        snprintf(probe, sizeof probe, "%s/%s", alldir, e->d_name);
+        struct stat st;
+        if (stat(probe, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (++hits > 1) break;   // 交集不唯一，不采信
+        snprintf(found, sizeof found, "%s", e->d_name);
+    }
+    closedir(a);
+    if (hits != 1) return 0;
+    int n = snprintf(out, outn, "%s", found);
+    return n > 0 && (size_t)n < outn;
+}
+
+// 交集拿到的是无后缀 wxid，数据目录可能是 <wxid>_xxxx；
+// 在已扫描的路径里找第一段以该 wxid 开头的目录。
+static int find_account_dir(const char *wxid, char *out, size_t outn) {
+    size_t wl = strlen(wxid);
+    for (int s = 0; s < g_ndbsalt; s++) {
+        char acc[256];
+        if (!db_account(g_dbpath[s], acc, sizeof acc)) continue;
+        if (strncmp(acc, wxid, wl) != 0) continue;
+        if (acc[wl] != 0 && acc[wl] != '_') continue;
+        int n = snprintf(out, outn, "%s", acc);
+        return n > 0 && (size_t)n < outn;
+    }
+    return 0;
 }
 
 static int write_json_file(const char *tmp_path, const char *final_path) {
@@ -590,23 +622,31 @@ static int write_json_file(const char *tmp_path, const char *final_path) {
         }
     }
     if (n_es > 0) {
-        // Prefer the real account dir: all_users holds shared/login DBs, so the
-        // first scanned path is not necessarily the user's wxid.
+        // 首选两处 login/ 目录的交集（见 login_intersection_account）；
+        // 拿不到再退回按扫描路径推断。
         char account[256] = "";
-        for (int s = 0; s < g_ndbsalt && !account[0]; s++) {
-            char acc[256];
-            if (db_account(g_dbpath[s], acc, sizeof acc) && strncasecmp(acc, "wxid_", 5) == 0)
-                snprintf(account, sizeof account, "%s", acc);
+        char account_dir[256] = "";
+        if (login_intersection_account(account, sizeof account))
+            find_account_dir(account, account_dir, sizeof account_dir);
+        if (!account[0]) {
+            for (int s = 0; s < g_ndbsalt && !account[0]; s++) {
+                char acc[256];
+                if (db_account(g_dbpath[s], acc, sizeof acc) && strncasecmp(acc, "wxid_", 5) == 0)
+                    snprintf(account, sizeof account, "%s", acc);
+            }
+            for (int s = 0; s < g_ndbsalt && !account[0]; s++) {
+                char acc[256];
+                if (!db_account(g_dbpath[s], acc, sizeof acc)) continue;
+                if (strcmp(acc, "all_users") != 0)
+                    snprintf(account, sizeof account, "%s", acc);
+            }
+            if (!account[0] && g_ndbsalt > 0)
+                db_account(g_dbpath[0], account, sizeof account);
         }
-        for (int s = 0; s < g_ndbsalt && !account[0]; s++) {
-            char acc[256];
-            if (!db_account(g_dbpath[s], acc, sizeof acc)) continue;
-            if (strcmp(acc, "all_users") != 0)
-                snprintf(account, sizeof account, "%s", acc);
-        }
-        if (!account[0] && g_ndbsalt > 0)
-            db_account(g_dbpath[0], account, sizeof account);
+        if (!account_dir[0])
+            snprintf(account_dir, sizeof account_dir, "%s", account);
         fprintf(f, ",\n  \"_account\": \"%s\"", account);
+        fprintf(f, ",\n  \"_account_dir\": \"%s\"", account_dir);
         int map_entries = 0;
         fputs(",\n  \"_db_map\": {", f);
         for (int e = 0; e < n_es; e++) {
@@ -643,7 +683,7 @@ static int write_json_file(const char *tmp_path, const char *final_path) {
     if (rename(tmp_path, final_path) != 0) return -1;
     static int last_verified = -1;
     if (verified != last_verified) {
-        wlog("verify: %d pair(s) via page-1 decrypt (raw=%d db salts=%d)",
+        wx_dumper_log("verify: %d pair(s) via page-1 decrypt (raw=%d db salts=%d)",
              verified, g_nrawkey, g_ndbsalt);
         last_verified = verified;
     }
@@ -654,15 +694,15 @@ static void write_json(void) {
     pthread_mutex_lock(&g_lock);
     int emitted = write_json_file(g_json_tmp, g_json);
     if (emitted < 0)
-        wlog("warning: could not write %s", g_json);
+        wx_dumper_log("warning: could not write %s", g_json);
     if (g_json_dl[0]) {
         int mirror = write_json_file(g_json_dl_tmp, g_json_dl);
         if (mirror < 0)
-            wlog("warning: could not write %s", g_json_dl);
+            wx_dumper_log("warning: could not write %s", g_json_dl);
     }
     g_dirty = 0;
     pthread_mutex_unlock(&g_lock);
-    wlog("json written: %d entries (keys=%d raw=%d db salts=%d)",
+    wx_dumper_log("json written: %d entries (keys=%d raw=%d db salts=%d)",
          emitted < 0 ? 0 : emitted, g_nkeys, g_nrawkey, g_ndbsalt);
 }
 
@@ -686,20 +726,20 @@ static void *mirror_main(void *arg) {
 static void *scanner_main(void *arg) {
     (void)arg;
     collect_db_salts();
-    wlog("scanner start: pid=%d", (int)getpid());
+    wx_dumper_log("scanner start: pid=%d", (int)getpid());
     write_json();   // keys captured so far must land even if mirroring is slow
     pthread_t mt;
     if (pthread_create(&mt, NULL, mirror_main, NULL) == 0)
         pthread_detach(mt);
     else
-        wlog("error: mirror thread could not start");
+        wx_dumper_log("error: mirror thread could not start");
     for (int i = 0; i < 2880; i++) {
         scan_once();
         if (g_dirty) write_json();
         sleep(i < 150 ? 2 : 30);
     }
     write_json();
-    wlog("scanner stopped after scan budget: %d key(s)", g_nkeys);
+    wx_dumper_log("scanner stopped after scan budget: %d key(s)", g_nkeys);
     return NULL;
 }
 
@@ -713,7 +753,7 @@ __attribute__((used)) static CCCryptorStatus wx_CCCrypt(CCOperation op, CCAlgori
     if (alg == kCCAlgorithmAES && keyLength == 32 && key) {
         static int logged = 0;
         if (logged < 40) {
-            wlog("cccrypt: op=%d alg=%u keylen=%zu datalen=%zu", (int)op, (unsigned)alg,
+            wx_dumper_log("cccrypt: op=%d alg=%u keylen=%zu datalen=%zu", (int)op, (unsigned)alg,
                  keyLength, dataInLength);
             logged++;
         }
@@ -734,7 +774,7 @@ __attribute__((used)) static int wx_pbkdf2(CCPBKDFAlgorithm algorithm, const cha
             char sh[33];
             for (int i = 0; i < 16; i++) snprintf(sh + i * 2, 3, "%02x", salt[i]);
             sh[32] = 0;
-            wlog("pbkdf2: pass_len=%zu salt=%s rounds=%u prf=%d dk_len=%zu",
+            wx_dumper_log("pbkdf2: pass_len=%zu salt=%s rounds=%u prf=%d dk_len=%zu",
                  passwordLen, sh, rounds, (int)prf, derivedKeyLen);
             logged++;
         }
@@ -762,7 +802,7 @@ __attribute__((used)) static int wx_pbkdf2(CCPBKDFAlgorithm algorithm, const cha
         }
         pthread_mutex_unlock(&g_lock);
         if (hit)
-            wlog("pbkdf2 hit: matched db salt=%s rounds=%u pass_len=%zu", match, rounds, passwordLen);
+            wx_dumper_log("pbkdf2 hit: matched db salt=%s rounds=%u pass_len=%zu", match, rounds, passwordLen);
     }
     int rc = CCKeyDerivationPBKDF(algorithm, password, passwordLen, salt, saltLen, prf,
                                   rounds, derivedKey, derivedKeyLen);
@@ -807,14 +847,14 @@ static void capture_sql_text(const char *sql, int nByte) {
     if (n < 99) return;
     static int logged = 0;
     if (logged < 8) {
-        wlog("fishhook sql: scanning %zu bytes", n);
+        wx_dumper_log("fishhook sql: scanning %zu bytes", n);
         logged++;
     }
     scan_bytes((const unsigned char *)sql, n);
 }
 
 static int wx_fish_sqlite3_key(sqlite3 *db, const void *pKey, int nKey) {
-    if (nKey > 0) wlog("fishhook sqlite3_key: nKey=%d", nKey);
+    if (nKey > 0) wx_dumper_log("fishhook sqlite3_key: nKey=%d", nKey);
     capture_key_bytes(pKey, nKey);
     wx_key_fn fn = orig_sqlite3_key;
     if (!fn) fn = (wx_key_fn)dlsym(RTLD_DEFAULT, "sqlite3_key");
@@ -822,7 +862,7 @@ static int wx_fish_sqlite3_key(sqlite3 *db, const void *pKey, int nKey) {
 }
 
 static int wx_fish_sqlite3_key_v2(sqlite3 *db, const char *zDb, const void *pKey, int nKey) {
-    wlog("fishhook sqlite3_key_v2: db=%s nKey=%d", zDb ? zDb : "(null)", nKey);
+    wx_dumper_log("fishhook sqlite3_key_v2: db=%s nKey=%d", zDb ? zDb : "(null)", nKey);
     capture_key_bytes(pKey, nKey);
     wx_key_v2_fn fn = orig_sqlite3_key_v2;
     if (!fn) fn = (wx_key_v2_fn)dlsym(RTLD_DEFAULT, "sqlite3_key_v2");
@@ -895,7 +935,7 @@ static void install_fishhook(void) {
         orig_sqlite3_prepare16_v3 = (wx_prepare16_v3_fn)dlsym(RTLD_DEFAULT, "sqlite3_prepare16_v3");
     if (!orig_sqlite3_exec) orig_sqlite3_exec = (wx_exec_fn)dlsym(RTLD_DEFAULT, "sqlite3_exec");
 
-    wlog("fishhook: rc=%d key=%p key_v2=%p prepare_v2=%p prepare_v3=%p prepare16_v2=%p "
+    wx_dumper_log("fishhook: rc=%d key=%p key_v2=%p prepare_v2=%p prepare_v3=%p prepare16_v2=%p "
          "prepare16_v3=%p exec=%p",
          rc, (void *)orig_sqlite3_key, (void *)orig_sqlite3_key_v2, (void *)orig_sqlite3_prepare_v2,
          (void *)orig_sqlite3_prepare_v3, (void *)orig_sqlite3_prepare16_v2,
@@ -918,10 +958,10 @@ WX_INTERPOSE(wx_interpose_pbkdf2,  wx_pbkdf2,          CCKeyDerivationPBKDF);
 
 static void dump_images(void) {
     uint32_t n = _dyld_image_count();
-    wlog("images: %u", n);
+    wx_dumper_log("images: %u", n);
     for (uint32_t i = 0; i < n; i++) {
         const char *nm = _dyld_get_image_name(i);
-        wlog("img[%u] %s", i, nm ? nm : "?");
+        wx_dumper_log("img[%u] %s", i, nm ? nm : "?");
     }
 }
 
@@ -930,18 +970,18 @@ static void wx_init(void) {
     init_paths();
     mkdir_p(g_dumpdir);
     dump_images();
-    wlog("addr CCCrypt=%p pbkdf2=%p", (void *)CCCrypt, (void *)CCKeyDerivationPBKDF);
+    wx_dumper_log("addr CCCrypt=%p pbkdf2=%p", (void *)CCCrypt, (void *)CCKeyDerivationPBKDF);
     char tmpdir[PATH_MAX];
     snprintf(tmpdir, sizeof tmpdir, "%s/tmp", g_home);
     mkdir(tmpdir, 0755);
     write_json();
     install_fishhook();
-    wlog("loaded into pid=%d, home=%s, dumpdir=%s, interpose=CCCrypt+PBKDF2, "
+    wx_dumper_log("loaded into pid=%d, home=%s, dumpdir=%s, interpose=CCCrypt+PBKDF2, "
          "fishhook=sqlite3_key/prepare/exec",
          (int)getpid(), g_home, g_dumpdir);
     pthread_t th;
     if (pthread_create(&th, NULL, scanner_main, NULL) == 0)
         pthread_detach(th);
     else
-        wlog("error: scanner thread could not start");
+        wx_dumper_log("error: scanner thread could not start");
 }

@@ -7,14 +7,16 @@
 
 ## 1. 结论先行
 
-| 问题                                       | 结论                                                                                                                      |
-| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| 能否不用 lldb 拿 SQLCipher raw key？           | 能。`DYLD_INSERT_LIBRARIES` + 自签名副本即可                                                                                     |
-| 为什么不能用 interpose / fishhook 直接挂 `sqlite3_key`？ | WeChat 的 SQLite codec 是**静态链接**的，`sqlite3_key` 在定义镜像内部被直接调用；interpose 只改动态绑定，fishhook 只改符号槽，两者都看不到这些调用                     |
-| 可靠的挂钩层在哪？                                | **CommonCrypto**：`CCCrypt`、`CCKeyDerivationPBKDF`，各镜像都是动态导入，interpose 生效                                                |
-| 抓到的 32 字节“密码”是页密钥吗？                      | 不是。它是 PBKDF2 的 **输入**；页密钥是 `CCKeyDerivationPBKDF` 的 **32 字节输出**                                                         |
-| 如何保证抓到的 key 是对的？                         | 进程内对数据库第 1 页做 AES-256-CBC 解密，校验恢复出的页头                                                                                   |
-| 宿主为什么读不了数据库？                             | TCC 拦截容器路径（`Operation not permitted`）；由注入进程（在 WeChat 沙箱内）把库复制到 `$WX_DUMP_DIR`（默认 `WeChatSqlcipherKeyDumper/out`，沙箱拒绝时回退 `~/Downloads`） |
+
+| 问题                                             | 结论                                                                                                                                                                                                    |
+| ---------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 能否不用 lldb 拿 SQLCipher raw key？                 | 能。`DYLD_INSERT_LIBRARIES` + 自签名副本即可                                                                                                                                                                   |
+| 为什么不能用 interpose / fishhook 直接挂 `sqlite3_key`？ | WeChat 的 SQLite codec 是**静态链接**的，`sqlite3_key` 在定义镜像内部被直接调用；interpose 只改动态绑定，fishhook 只改符号槽，两者都看不到这些调用                                                                                                |
+| 可靠的挂钩层在哪？                                      | **CommonCrypto**：`CCCrypt`、`CCKeyDerivationPBKDF`，各镜像都是动态导入，interpose 生效                                                                                                                              |
+| 抓到的 32 字节“密码”是页密钥吗？                            | 不是。它是 PBKDF2 的 **输入**；页密钥是 `CCKeyDerivationPBKDF` 的 **32 字节输出**                                                                                                                                       |
+| 如何保证抓到的 key 是对的？                               | 进程内对数据库第 1 页做 AES-256-CBC 解密，校验恢复出的页头                                                                                                                                                                 |
+| 宿主为什么读不了数据库？                                   | TCC 拦截容器路径（`Operation not permitted`）；由注入进程（在 WeChat 沙箱内 `${HOME}/Library/Containers/com.tencent.xinWeChat/Data/Documents/`）把库复制到 `$WX_DUMP_DIR`（默认 `WeChatSqlcipherKeyDumper/out`，沙箱拒绝时回退 `~/Downloads/wechat_dumper_out`） |
+
 
 ---
 
@@ -99,7 +101,7 @@ bash scripts/build-runtime.sh
 
 > 这里沿用原 App 的 entitlements，因此副本仍能访问 WeChat 沙盒容器。输出目录由
 > `WX_DUMP_DIR` 指定，默认工作区内的 `WeChatSqlcipherKeyDumper/out`；如果沙箱拒绝写工作区，
-> 再回退到 entitlement 放行的 `~/Downloads` 作为临时中转（见第 6 节）。
+> 再回退到 entitlement 放行的 `~/Downloads/wechat_dumper_out` 作为临时中转（见第 6 节）。
 
 ---
 
@@ -142,7 +144,7 @@ codesign --verify --strict build/weixin-key-dumper.dylib
   4. 递归扫描容器内 `.db` 的 16 字节 salt；
   5. 用候选 key 试解密每个库的第 1 页，只输出**校验通过**的 `{salt: key}`；
   6. 把容器内**全部** `.db`（含 `-wal`/`-shm`，保持 `xwechat_files/<账号>/` 下的相对路径）复制到 `$WX_DUMP_DIR/xwechat_files/`；
-  7. 结果同时写容器内 `$HOME/tmp/` 与 `$WX_DUMP_DIR/`；`WX_DUMP_DIR` 未设置时默认 `~/Downloads`（沙箱回退）。
+  7. 结果同时写容器内 `$HOME/tmp/` 与 `$WX_DUMP_DIR/`；`WX_DUMP_DIR` 未设置时默认 `~/Downloads/wechat_dumper_out`（沙箱回退）。
 
 可选自检：interpose 段应有 2 个二元组，fishhook 入口应作为导出符号存在。
 
@@ -178,14 +180,15 @@ DYLD_INSERT_LIBRARIES=$PWD/build/weixin-key-dumper.dylib \
 ```
 
 > dumper 启动时会在沙箱内对 `WX_DUMP_DIR`（默认工作区 `out/`）做一次写探测；被拒绝时
-> （ad-hoc 副本上临时例外 entitlement 不生效）自动回退到 `~/Downloads`，并在日志里记一条
+> （ad-hoc 副本上临时例外 entitlement 不生效）自动回退到 `~/Downloads/wechat_dumper_out`，并在日志里记一条
 > `warning: ... fell back to ...`。WeChat 停止后把结果复制回 `out/`：
 >
 > ```bash
+> D=~/Downloads/wechat_dumper_out
 > mkdir -p out
-> cp ~/Downloads/wechat_db_keys.json ~/Downloads/weixin-key-dumper.log out/
-> cp -R ~/Downloads/xwechat_files out/
-> rm -rf ~/Downloads/xwechat_files ~/Downloads/wechat_db_keys.json ~/Downloads/weixin-key-dumper.log
+> cp "$D/wechat_db_keys.json" "$D/weixin-key-dumper.log" out/
+> cp -R "$D/xwechat_files" "$D/app_data" out/
+> rm -rf "$D"/*
 > ```
 
 > 实测：若已有正常 WeChat 实例在运行，注入副本可能不会打开任何加密库
@@ -194,7 +197,7 @@ DYLD_INSERT_LIBRARIES=$PWD/build/weixin-key-dumper.dylib \
 日志里检查关键行：
 
 ```bash
-tail -20 out/weixin-key-dumper.log        # 回退时：tail -20 ~/Downloads/weixin-key-dumper.log
+tail -20 out/weixin-key-dumper.log        # 回退时：tail -20 ~/Downloads/wechat_dumper_out/weixin-key-dumper.log
 # db scan: 20 salt(s) found
 # db copy: db_storage/message/message_0.db (... bytes incl. wal/shm)
 # db mirror: 20 db(s), 20962968 bytes total -> .../WeChatSqlcipherKeyDumper/out/xwechat_files
@@ -241,25 +244,27 @@ otool -l runtime/WeChat.app/Contents/MacOS/WeChat | grep -B2 -A4 weixin-key-dump
 4.2.0 实测记录（2026-11-04）：
 
 - 两个 slice 都成功插入，`LC_LOAD_DYLIB` 的 `cmdsize` 为 80 字节：
-  `sizeofcmds` x86_64 5128→5208、arm64 4800→4880（头部可用空隙约 49 KB）
+`sizeofcmds` x86_64 5128→5208、arm64 4800→4880（头部可用空隙约 49 KB）
 - 启动命令**未设置** `DYLD_INSERT_LIBRARIES`、也未设置 `WX_DUMP_DIR`，日志仍出现
-  `loaded into pid=...`，并完成 `db mirror: 20 db(s), 20962968 bytes total`
+`loaded into pid=...`，并完成 `db mirror: 20 db(s), 20962968 bytes total`
 - 该次启动 WeChat 未打开加密库（`pbkdf2 hit` 为 0），说明密钥抓取仍取决于 WeChat 是否实际
-  打开数据库，与注入方式无关
+打开数据库，与注入方式无关
 - 验证后已恢复副本：`Contents/MacOS/WeChat` 还原为 `build/WeChat-4.2.0-original`、删除嵌入的
-  dylib 并重新签名；`build/WeChat-4.2.0-patched` 保留作可用产物
+dylib 并重新签名；`build/WeChat-4.2.0-patched` 保留作可用产物
 
 与 `DYLD_INSERT_LIBRARIES` 对比：
 
-| | `DYLD_INSERT_LIBRARIES` | `LC_LOAD_DYLIB` |
-| --- | --- | --- |
-| 修改二进制 | 否 | 是（只写头部空隙） |
-| 启动方式 | 必须直接执行可执行文件（Finder/Dock 不传环境变量） | 任意方式，双击即可 |
-| 环境变量依赖 | 需要 | 无 |
-| 重签要求 | 需要（去掉 hardened runtime） | 需要（改完签名必然失效） |
-| dylib 丢失后果 | 只是不注入 | 硬加载失败会导致 App 起不来（可改 `LC_LOAD_WEAK_DYLIB` 兜底） |
-| WeChat 升级影响 | 重建副本即可 | 需重新复制、注入、签名 |
-| 适合场景 | 临时调试、可脚本化启动 | 想按普通 App 方式启动、不依赖环境 |
+
+|             | `DYLD_INSERT_LIBRARIES`         | `LC_LOAD_DYLIB`                              |
+| ----------- | ------------------------------- | -------------------------------------------- |
+| 修改二进制       | 否                               | 是（只写头部空隙）                                    |
+| 启动方式        | 必须直接执行可执行文件（Finder/Dock 不传环境变量） | 任意方式，双击即可                                    |
+| 环境变量依赖      | 需要                              | 无                                            |
+| 重签要求        | 需要（去掉 hardened runtime）         | 需要（改完签名必然失效）                                 |
+| dylib 丢失后果  | 只是不注入                           | 硬加载失败会导致 App 起不来（可改 `LC_LOAD_WEAK_DYLIB` 兜底） |
+| WeChat 升级影响 | 重建副本即可                          | 需重新复制、注入、签名                                  |
+| 适合场景        | 临时调试、可脚本化启动                     | 想按普通 App 方式启动、不依赖环境                          |
+
 
 注意事项：
 
@@ -267,9 +272,9 @@ otool -l runtime/WeChat.app/Contents/MacOS/WeChat | grep -B2 -A4 weixin-key-dump
 - 建议用 `@executable_path/...` 相对路径；绝对路径在副本移动后失效。
 - 只 patch 主可执行文件，`WeChatAppEx` 等 helper 不会加载 dumper；抓 DB key 只需主进程。
 - 不要改 `/Applications/WeChat.app`（App Management 保护，`com.apple.macl`），只在
-  `runtime/` 副本操作。
+`runtime/` 副本操作。
 - 每次启动都会自动加载并镜像全部库；日常使用完建议恢复未打补丁的副本（上面已还原），
-  避免把数据反复写到 out/。
+避免把数据反复写到 out/。
 
 ---
 
@@ -284,15 +289,16 @@ ls: .../db_storage/message/: Operation not permitted
 
 而注入进程在 WeChat 沙箱内，把**所有** `.db` 复制到 `$WX_DUMP_DIR/xwechat_files/`，保持原相对路径。
 `WX_DUMP_DIR` 默认指向工作区 `WeChatSqlcipherKeyDumper/out`；dumper 启动时探测其可写性，
-被沙箱拒绝时自动回退到 `~/Downloads`（副本唯一被 entitlement 放行的容器外可写位置）。
+被沙箱拒绝时自动回退到 `~/Downloads/wechat_dumper_out`（副本唯一被 entitlement 放行的容器外可写位置）。
 
 ```
-out/xwechat_files/.account                          # 从 /db_storage/ 前的路径段推导
-out/xwechat_files/db_storage/message/message_0.db    # 其余库同理，均含 -wal / -shm
-out/xwechat_files/db_storage/contact/contact.db
-out/xwechat_files/db_storage/contact/contact_fts.db
-out/xwechat_files/db_storage/session/session.db
-out/xwechat_files/login/wxid_xxx/key_info.db        # 明文库
+out/xwechat_files/wxid_xxx/db_storage/message/message_0.db   # 保留账号目录，与沙盒布局一致
+out/xwechat_files/wxid_xxx/db_storage/contact/contact.db
+out/xwechat_files/wxid_xxx/db_storage/contact/contact_fts.db
+out/xwechat_files/wxid_xxx/db_storage/session/session.db
+out/xwechat_files/all_users/login/wxid_xxx/key_info.db       # 明文库
+out/app_data/login/wxid_xxx/key_info.dat                     # 与沙盒同级同路径
+out/app_data/net/kvcomm/...
 ...
 ```
 
@@ -314,15 +320,15 @@ WeChatSqlcipherKeyDumper 负责产出 `out/wechat_db_keys.json` 与 `out/xwechat
 bash scripts/decrypt-dbs.sh
 ```
 
-脚本只处理 `out/xwechat_files/` 下已经存在的 `.db`（不访问 WeChat 容器），按文件头 salt 匹配 key，输出到各库同目录：`<NAME>.db` -> `<NAME>_decrypted.db`（如 `db_storage/message/message_0_decrypted.db`），权限 600；原始加密库保持只读。明文库（如 `login/.../key_info.db`）用 `sqlite3 .backup` 合并 WAL 后直出，空加密库也会导出为 0 表明文文件。
+脚本只处理 `out/xwechat_files/` 下已经存在的 `.db`（不访问 WeChat 容器），按文件头 salt 匹配 key，输出到各库同目录：`<NAME>.db` -&gt; `<NAME>_decrypted.db`（如 `db_storage/message/message_0_decrypted.db`），权限 600；原始加密库保持只读。明文库（如 `login/.../key_info.db`）用 `sqlite3 .backup` 合并 WAL 后直出，空加密库也会导出为 0 表明文文件。
 
 > `*_fts.db` 的 FTS 虚拟表使用微信自定义分词器（`MMFtsTokenizer`），用普通 SQLite 查询这些虚拟表会报
 > `SQL logic error`；`sqlcipher_export` 导出的是完整页面，普通表不受影响。
 
 也可以继续用任意支持 SQLCipher 4 的工具直接消费：
 
-- `out/wechat_db_keys.json` 是 `{ "<16 字节 salt 的 hex>": "<32 字节 raw key 的 hex>", ..., "_account": "wxid_...", "_db_map": { "<salt>": ["db_storage/..."] } }`；
-  `_account` 记录账号 wxid，`_db_map` 标明每个 salt 对应的库相对路径（注入 dumper 产出；lldb 扫描两者为空字符串/空对象），按 salt 取 key 时忽略它们即可；
+- `out/wechat_db_keys.json` 是 `{ "<16 字节 salt 的 hex>": "<32 字节 raw key 的 hex>", ..., "_account": "wxid_...", "_account_dir": "wxid_...", "_db_map": { "<salt>": ["<account>/db_storage/..."] } }`；
+`_account` 取 `app_data/login/` 与 `xwechat_files/all_users/login/` 下同名 `wxid_*` 目录的交集（无 `_xxxx` 后缀），交集唯一即为当前登录账号，否则回退到按扫描路径推断；`_account_dir` 是对应的实际数据目录名（如 `wxid_xxx_efd7`）；`_db_map` 标明每个 salt 对应的库相对路径（注入 dumper 产出；lldb 扫描均为空），按 salt 取 key 时忽略它们即可；
 - 读取每个库文件前 16 字节得到 `salt`，从 JSON 取出对应 `key`；
 - 拼成 `PRAGMA key = "x'<key><salt>'"`，并设置 `cipher_compatibility = 4`。
 
@@ -340,7 +346,7 @@ DETACH DATABASE plaintext;
 
 ```bash
 cd WeChatSqlcipherKeyDumper
-db=out/xwechat_files/db_storage/contact/contact.db
+db=out/xwechat_files/<account>/db_storage/contact/contact.db
 salt=$(xxd -p -l 16 "$db")
 key=$(python3 -c 'import json,sys; print(json.load(open("out/wechat_db_keys.json"))[sys.argv[1]])' "$salt")
 cp "$db" out/contact.db
@@ -358,11 +364,13 @@ SQL
 
 一次实测（能力 A）的输出：**20 个 `.db` 全部导出成功**（0 失败、0 缺密钥），合计约 5.2 MB：
 
-| 类别 | 数量 | 说明 |
-| --- | --- | --- |
-| 普通 SQLCipher 库 | 17 | `message_0`、`contact`、`session`、`emoticon`、`sns`、`general` 等 |
-| 空加密库 | 2 | `weclaw.db`、`solitaire.db`（4096 字节，0 表） |
-| 明文库 | 1 | `login/.../key_info.db` |
+
+| 类别             | 数量  | 说明                                                           |
+| -------------- | --- | ------------------------------------------------------------ |
+| 普通 SQLCipher 库 | 17  | `message_0`、`contact`、`session`、`emoticon`、`sns`、`general` 等 |
+| 空加密库           | 2   | `weclaw.db`、`solitaire.db`（4096 字节，0 表）                      |
+| 明文库            | 1   | `login/.../key_info.db`                                      |
+
 
 校验（以上述示例输出为例）：
 
@@ -387,7 +395,7 @@ sqlite3 out/contact.dec.db \
 pgrep -f 'runtime/WeChat.app/Contents/MacOS/WeChat$' | xargs kill
 
 # 结果直接写在 out/；沙箱回退时确认 Downloads 已清空
-ls ~/Downloads | grep -i wx || true
+ls ~/Downloads/wechat_dumper_out 2>/dev/null || true
 ```
 
 `WeChatSqlcipherKeyDumper/.gitignore` 已排除敏感数据与生成物，避免误提交：
@@ -407,14 +415,16 @@ out/
 
 **能，但有明确前提。**
 
-| 场景 | 旧 key 是否可用 | 说明 |
-| --- | --- | --- |
-| 同一数据库文件、salt 未变 | ✅ 可反复使用 | key 只与“32 字节口令 + 文件 salt”绑定；解密任意副本、含 `-wal` 数据都行 |
-| 备份/复制过的旧库 | ✅ | 只要文件头 16 字节 salt 相同 |
-| WeChat 升级但保留数据库 | ✅（通常） | salt 存在文件里，升级一般不重建库；用 salt 是否命中即可判断 |
-| WeChat 重装 / 清数据 / 重新登录 / 修改数据库口令 | ❌ | 会重新生成 salt，需重新注入抓取一次 |
-| 新的 `message_1.db` 等之后才创建的库 | ❌ | 新文件有新 salt，需要再跑一次抓取（一次启动即可） |
-| 换账号 | ❌ | 每个账号的文件 salt/口令都不同 |
+
+| 场景                               | 旧 key 是否可用 | 说明                                               |
+| -------------------------------- | ---------- | ------------------------------------------------ |
+| 同一数据库文件、salt 未变                  | ✅ 可反复使用    | key 只与“32 字节口令 + 文件 salt”绑定；解密任意副本、含 `-wal` 数据都行 |
+| 备份/复制过的旧库                        | ✅          | 只要文件头 16 字节 salt 相同                              |
+| WeChat 升级但保留数据库                  | ✅（通常）      | salt 存在文件里，升级一般不重建库；用 salt 是否命中即可判断              |
+| WeChat 重装 / 清数据 / 重新登录 / 修改数据库口令 | ❌          | 会重新生成 salt，需重新注入抓取一次                             |
+| 新的 `message_1.db` 等之后才创建的库       | ❌          | 新文件有新 salt，需要再跑一次抓取（一次启动即可）                      |
+| 换账号                              | ❌          | 每个账号的文件 salt/口令都不同                               |
+
 
 快速判断覆盖情况：
 
@@ -437,7 +447,7 @@ PY
 
 1. WeChat 内部持有一段 **32 字节的数据库口令**（由登录态/本地材料派生，抓包点在 PBKDF2 的 `password` 参数）。
 2. 打开每个库时，取该文件**前 16 字节 salt**，执行
-   `PBKDF2-HMAC-SHA512(password, salt, 256000 轮, dkLen=32)`，得到 **32 字节 AES-256 页密钥**。
+ `PBKDF2-HMAC-SHA512(password, salt, 256000 轮, dkLen=32)`，得到 **32 字节 AES-256 页密钥**。
 3. 再用 `salt ^ 0x3a`、2 轮 PBKDF2 派生 HMAC 密钥，用于每页 HMAC 校验。
 4. 每页数据以 AES-256-CBC 加密，IV 存在页尾（HMAC 之前）。
 5. 因此：
@@ -451,47 +461,51 @@ PY
 
 ## 10. 踩坑与排查记录
 
-| 现象                                             | 原因                                   | 处理                                                 |
-| ---------------------------------------------- | ------------------------------------ | -------------------------------------------------- |
-| interpose / fishhook 的 `sqlite3_key` 从不触发      | codec 静态链接，镜像内直接调用，没有符号槽            | 改挂 CommonCrypto；fishhook 只对动态导入 SQLite 的宿主有效     |
-| 抓到 32 字节“key”但解密失败                             | 那是 PBKDF2 输入口令，不是页密钥                 | 捕获 `CCKeyDerivationPBKDF` 的 32 字节输出                |
-| 日志显示 `rounds=2` 的 key 解不开页                     | 那是 HMAC fast-KDF 输出                  | 页解密校验时自动丢弃                                         |
-| 宿主机 `ls/xxd` 容器报 EPERM                         | TCC 限制                               | 由注入进程复制到 `$WX_DUMP_DIR`（out 或回退的 `~/Downloads`） |
-| `/Applications/WeChat.app` 内文件 `touch` 报 EPERM | App Management（`com.apple.macl`）     | 只在 `WeChatSqlcipherKeyDumper/runtime/` 副本操作                           |
-| WeChat 自动升级后 dylib 消失                               | 升级重写 bundle                          | 重新 `ditto` + 重新签名；不要改 `/Applications/WeChat.app`   |
-| 二次启动日志无 `pbkdf2 hit`                           | 已有 WeChat 实例占用（单实例模式）                      | 完全退出 WeChat 后再注入运行                                       |
-| `weclaw.db`/`solitaire.db` 导出后 0 表             | WeChat 预建的 4096 字节空加密库，密钥正确               | 视为成功（空库）                                           |
-| FTS 库 `quick_check` 报 `SQL logic error`        | WeChat 自定义 FTS 模块/分词器不在系统 SQLite 中，源库同样报错 | 用基表行数比对验证                                          |
-| zsh 下 `PIPESTATUS` 无效                          | zsh 用 `$pipestatus`（1-indexed）       | 需要判断退出码时不要接管道                                      |
-| `kill $pids` 报 illegal pid                     | zsh 默认不对变量做分词                        | 用 `pgrep ... | xargs kill`                         |
+
+| 现象                                             | 原因                                        | 处理                                               |
+| ---------------------------------------------- | ----------------------------------------- | ------------------------------------------------ |
+| interpose / fishhook 的 `sqlite3_key` 从不触发      | codec 静态链接，镜像内直接调用，没有符号槽                  | 改挂 CommonCrypto；fishhook 只对动态导入 SQLite 的宿主有效     |
+| 抓到 32 字节“key”但解密失败                             | 那是 PBKDF2 输入口令，不是页密钥                      | 捕获 `CCKeyDerivationPBKDF` 的 32 字节输出              |
+| 日志显示 `rounds=2` 的 key 解不开页                     | 那是 HMAC fast-KDF 输出                       | 页解密校验时自动丢弃                                       |
+| 宿主机 `ls/xxd` 容器报 EPERM                         | TCC 限制                                    | 由注入进程复制到 `$WX_DUMP_DIR`（out 或回退的 `~/Downloads/wechat_dumper_out`）  |
+| `/Applications/WeChat.app` 内文件 `touch` 报 EPERM | App Management（`com.apple.macl`）          | 只在 `WeChatSqlcipherKeyDumper/runtime/` 副本操作      |
+| WeChat 自动升级后 dylib 消失                          | 升级重写 bundle                               | 重新 `ditto` + 重新签名；不要改 `/Applications/WeChat.app` |
+| 二次启动日志无 `pbkdf2 hit`                           | 已有 WeChat 实例占用（单实例模式）                     | 完全退出 WeChat 后再注入运行                               |
+| `weclaw.db`/`solitaire.db` 导出后 0 表             | WeChat 预建的 4096 字节空加密库，密钥正确               | 视为成功（空库）                                         |
+| FTS 库 `quick_check` 报 `SQL logic error`        | WeChat 自定义 FTS 模块/分词器不在系统 SQLite 中，源库同样报错 | 用基表行数比对验证                                        |
+| zsh 下 `PIPESTATUS` 无效                          | zsh 用 `$pipestatus`（1-indexed）            | 需要判断退出码时不要接管道                                    |
+| `kill $pids` 报 illegal pid                     | zsh 默认不对变量做分词                             | 用 `pgrep ... | xargs kill`                       |
+
 
 ---
 
 ## 11. 文件清单
 
-| 路径 | 作用 |
-| --- | --- |
-| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/weixin-key-dumper.c` | 注入用 dylib 主体（interpose + fishhook 接线、页解密校验、库复制） |
-| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/fishhook.c` / `fishhook.h` | Mach-O 符号槽改写 |
-| `WeChatSqlcipherKeyDumper/build/weixin-key-dumper.dylib` | 构建产物（ad-hoc 签名） |
-| `WeChatSqlcipherKeyDumper/src/inject/inject.c` / `WeChatSqlcipherKeyDumper/build/inject` | LC_LOAD_DYLIB 注入器源码与产物 |
-| `WeChatSqlcipherKeyDumper/src/wechat-key-dumper/` | 独立 fishhook dumper（可单独构建） |
-| `WeChatSqlcipherKeyDumper/build/wechat-key-dumper.dylib` | 该 dumper 的构建产物（`src/wechat-key-dumper/build-dylib.sh` 构建并签名） |
-| `WeChatSqlcipherKeyDumper/scripts/run-all.sh` | 一键入口：按需构建/重建、启动、等待密钥与镜像、回收沙箱回退产物、校验摘要、按需解密 |
-| `WeChatSqlcipherKeyDumper/scripts/decrypt-dbs.sh` | 批量解密 `out/xwechat_files` 的库，输出到各库同目录的 `<NAME>_decrypted.db`（明文库直出） |
-| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/build-dylib.sh` | 能力 A 的构建脚本 |
-| `WeChatSqlcipherKeyDumper/src/inject/build-inject.sh` | 注入器构建脚本 |
-| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/run-dyld.sh` | DYLD 注入启动工作区副本 |
-| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/test-dylib.sh` | fishhook 端到端验证（test-host + 假 SQLite 库） |
-| `WeChatSqlcipherKeyDumper/src/lldb-scan/scan-keys.py` / `scan.sh` | 无注入的 lldb 扫内存能力 |
-| `WeChatSqlcipherKeyDumper/build/WeChat-4.2.0-original` | 4.2.0 原始主可执行文件备份 |
-| `WeChatSqlcipherKeyDumper/build/WeChat-4.2.0-patched` | 已插入 LC_LOAD_DYLIB 的主可执行文件（实测可用） |
-| `WeChatSqlcipherKeyDumper/out/` | 最终产出：`wechat_db_keys.json`、`xwechat_files/`、`weixin-key-dumper.log` |
-| `WeChatSqlcipherKeyDumper/runtime/WeChat.app` | 工作区运行副本（原 entitlements 重签，升级后需重建） |
-| `WeChatSqlcipherKeyDumper/scripts/build-runtime.sh` | 准备工作区运行副本：复制、导出 entitlements、ad-hoc 重签 |
-| `WeChatSqlcipherKeyDumper/config/entitlements-<version>-raw.plist` | 由 `scripts/build-runtime.sh` 从原 App 导出（升级后随版本更新） |
-| `WeChatSqlcipherKeyDumper/docs/原理-fishhook-vs-interpose.md` | 两种挂钩方式的原理、对比与限制 |
-| `WeChatSqlcipherKeyDumper/.gitignore` | 排除构建产物、运行副本与密钥/数据库输出 |
+
+| 路径                                                                                       | 作用                                                                  |
+| ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
+| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/weixin-key-dumper.c`                     | 注入用 dylib 主体（interpose + fishhook 接线、页解密校验、库复制）                     |
+| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/fishhook.c` / `fishhook.h`               | Mach-O 符号槽改写                                                        |
+| `WeChatSqlcipherKeyDumper/build/weixin-key-dumper.dylib`                                 | 构建产物（ad-hoc 签名）                                                     |
+| `WeChatSqlcipherKeyDumper/src/inject/inject.c` / `WeChatSqlcipherKeyDumper/build/inject` | LC\_LOAD\_DYLIB 注入器源码与产物                                            |
+| `WeChatSqlcipherKeyDumper/src/wechat-key-dumper/`                                        | 独立 fishhook dumper（可单独构建）                                           |
+| `WeChatSqlcipherKeyDumper/build/wechat-key-dumper.dylib`                                 | 该 dumper 的构建产物（`src/wechat-key-dumper/build-dylib.sh` 构建并签名）        |
+| `WeChatSqlcipherKeyDumper/scripts/run-all.sh`                                            | 一键入口：按需构建/重建、启动、等待密钥与镜像、回收沙箱回退产物、校验摘要、按需解密                          |
+| `WeChatSqlcipherKeyDumper/scripts/decrypt-dbs.sh`                                        | 批量解密 `out/xwechat_files` 的库，输出到各库同目录的 `<NAME>_decrypted.db`（明文库直出）  |
+| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/build-dylib.sh`                          | 能力 A 的构建脚本                                                          |
+| `WeChatSqlcipherKeyDumper/src/inject/build-inject.sh`                                    | 注入器构建脚本                                                             |
+| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/run-dyld.sh`                             | DYLD 注入启动工作区副本                                                      |
+| `WeChatSqlcipherKeyDumper/src/weixin-key-dumper/test-dylib.sh`                           | fishhook 端到端验证（test-host + 假 SQLite 库）                              |
+| `WeChatSqlcipherKeyDumper/src/lldb-scan/scan-keys.py` / `scan.sh`                        | 无注入的 lldb 扫内存能力                                                     |
+| `WeChatSqlcipherKeyDumper/build/WeChat-4.2.0-original`                                   | 4.2.0 原始主可执行文件备份                                                    |
+| `WeChatSqlcipherKeyDumper/build/WeChat-4.2.0-patched`                                    | 已插入 LC\_LOAD\_DYLIB 的主可执行文件（实测可用）                                   |
+| `WeChatSqlcipherKeyDumper/out/`                                                          | 最终产出：`wechat_db_keys.json`、`xwechat_files/`、`weixin-key-dumper.log` |
+| `WeChatSqlcipherKeyDumper/runtime/WeChat.app`                                            | 工作区运行副本（原 entitlements 重签，升级后需重建）                                   |
+| `WeChatSqlcipherKeyDumper/scripts/build-runtime.sh`                                      | 准备工作区运行副本：复制、导出 entitlements、ad-hoc 重签                              |
+| `WeChatSqlcipherKeyDumper/config/entitlements-<version>-raw.plist`                       | 由 `scripts/build-runtime.sh` 从原 App 导出（升级后随版本更新）                    |
+| `WeChatSqlcipherKeyDumper/docs/原理-fishhook-vs-interpose.md`                              | 两种挂钩方式的原理、对比与限制                                                     |
+| `WeChatSqlcipherKeyDumper/.gitignore`                                                    | 排除构建产物、运行副本与密钥/数据库输出                                                |
+
 
 ---
 
@@ -500,5 +514,5 @@ PY
 - 仅处理**本机、本人账号**的数据；
 - 只解密数据库**副本**，原始加密文件字节不变；
 - 不处理他人数据、不发布解密结果或密钥；
-- 所有生成物与中间文件均位于 `Wechat/` 工作区内；`~/Downloads` 仅在沙箱拒绝写
-  `WeChatSqlcipherKeyDumper/out` 时充当一次性中转（复制回 `out/` 后立即删除）。
+- 所有生成物与中间文件均位于 `Wechat/` 工作区内；`~/Downloads/wechat_dumper_out` 仅在沙箱拒绝写
+`WeChatSqlcipherKeyDumper/out` 时充当一次性中转（复制回 `out/` 后清空，目录本身可保留）。

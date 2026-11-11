@@ -11,11 +11,13 @@ WeChatSqlcipherKeyDumper/
 ├── README.md
 ├── scripts/                       # 顶层编排脚本
 │   ├── run-all.sh                 # 一键入口：按需构建/重建 -> 启动 -> 等待 -> 回收 -> 校验 -> 解密
+│   ├── just-sync-sandbox.sh       # 复用已有密钥：从沙盒同步最新库（不注入 WeChat、不解密）
 │   ├── decrypt-dbs.sh             # 批量解密 out/xwechat_files 的库，输出到各库同目录
 │   └── build-runtime.sh           # 复制 WeChat 副本、导出 entitlements 并重签
 ├── src/
 │   ├── weixin-key-dumper/         # 能力 A：interpose + fishhook 主 dumper（可独立构建）
 │   │   ├── weixin-key-dumper.c    # 抓取、页解密校验、库镜像、两层挂钩接线
+│   │   ├── weixin-emoji-dumper.c/.h # 表情缓存与 kvcomm 镜像（独立模块）
 │   │   ├── fishhook.c / .h        # Mach-O 符号槽改写
 │   │   ├── build-dylib.sh         # 构建 + 签名 weixin-key-dumper.dylib
 │   │   ├── run-dyld.sh            # 退出 WeChat 后，DYLD 注入启动工作区副本
@@ -38,7 +40,7 @@ WeChatSqlcipherKeyDumper/
 ├── config/                        # 从原 App 导出的 entitlements（<version>-raw.plist）
 ├── build/                         # 构建产物、测试 fixture 与日志
 ├── runtime/WeChat.app             # 工作区运行副本（原 entitlements 重签）
-└── out/                           # 最终产出：wechat_db_keys.json、xwechat_files/、日志
+└── out/                           # 最终产出：wechat_db_keys.json、xwechat_files/、app_data/、日志
 ```
 
 ## 快速开始
@@ -50,17 +52,35 @@ cd WeChatSqlcipherKeyDumper
 bash scripts/run-all.sh
 ```
 
-可调环境变量：`WAIT_SECONDS`（默认 900）、`QUIET_SECONDS`（默认 15）、`SKIP_BUILD=1`、`SKIP_DECRYPT=1`、`REBUILD_RUNTIME=1`、`WX_DUMP_DIR`。脚本会比较源文件与 dylib 新旧、WeChat 与 runtime 副本版本，按需构建/重建；抓取结束后按 mtime 决定是否解密。若本次只捕到部分 key，会合并上次 JSON 中同 salt 的 key，避免覆盖完整结果。沙箱拒绝写 `out/` 时自动回退 `~/Downloads` 并在结束后回收、清理。
+可调环境变量：`WAIT_SECONDS`（默认 900，最长等待）、`QUIET_SECONDS`（默认 30，有 key 后需保持稳定多久）、`IDLE_SECONDS`（默认 300，一个 key 都没抓到时提前判失败）、`SKIP_BUILD=1`、`SKIP_DECRYPT=1`、`REBUILD_RUNTIME=1`、`WX_DUMP_DIR`。脚本会比较源文件与 dylib 新旧、WeChat 与 runtime 副本版本，按需构建/重建；抓取结束后按 mtime 决定是否解密。若本次只捕到部分 key，会合并上次 JSON 中同 salt 的 key，避免覆盖完整结果。沙箱拒绝写 `out/` 时自动回退 `~/Downloads/wechat_dumper_out` 并在结束后回收、清理。
 
 解密镜像（run-all 完成后自动执行；也可单独运行；只处理已落到 `out/xwechat_files/` 的库）：
 
 ```bash
 bash scripts/decrypt-dbs.sh
-# 例：out/xwechat_files/db_storage/bizchat/bizchat.db
-#  -> out/xwechat_files/db_storage/bizchat/bizchat_decrypted.db
+# 例：out/xwechat_files/<account>/db_storage/bizchat/bizchat.db
+#  -> out/xwechat_files/<account>/db_storage/bizchat/bizchat_decrypted.db
 ```
 
 `*_fts_decrypted.db` 的 FTS 虚拟表使用微信自定义分词器（`MMFtsTokenizer`），用普通 SQLite 查询这些虚拟表会报 `SQL logic error`；导出本身成功，普通表可正常读取。
+
+### 已有密钥时只同步最新数据（无需再次注入）
+
+SQLCipher 的 key 由库文件头 16 字节 salt 决定，salt 不随写入变化，因此首次成功抓到的
+`wechat_db_keys.json` 对同一账号长期有效。之后只想更新到最新数据时：
+
+```bash
+bash scripts/just-sync-sandbox.sh     # 只同步
+bash scripts/decrypt-dbs.sh           # 再导出明文副本
+```
+
+`just-sync-sandbox.sh` 直接读 WeChat 沙盒 `Documents/`（需要终端有读权限），把 `db_storage`
+下所有库（含 `-wal`/`-shm`）、表情缓存、`app_data/login`、`app_data/net/kvcomm` 同步到 `out/`，
+并按 salt 校验密钥覆盖情况。它**不做解密**，结束后会提示调用 `decrypt-dbs.sh`。
+不启动、不注入 WeChat，微信运行中也可执行。
+
+- `--src`/`--out` 覆盖路径。
+- 若出现「salt 没有对应密钥」（换了账号或新增库），需重新运行 `run-all.sh` 抓取。
 
 分步执行：
 
@@ -76,13 +96,13 @@ bash scripts/build-runtime.sh
 # 3) 完全退出 WeChat 后启动注入副本；结果直接写入 out/
 bash src/weixin-key-dumper/run-dyld.sh
 
-# 4) WeChat 打开/登录后查看结果（沙箱拒绝写 out/ 时会在 ~/Downloads）
+# 4) WeChat 打开/登录后查看结果（沙箱拒绝写 out/ 时会在 ~/Downloads/wechat_dumper_out）
 ls out/                          # wechat_db_keys.json、xwechat_files/、weixin-key-dumper.log
 ```
 
-dumper 启动时会在沙箱内对输出目录做一次写探测：`out/` 不可写时自动回退到 `~/Downloads`
-（日志记一条 `warning: ... fell back to ...`）。此时把 Downloads 里的三个结果复制到 `out/`，
-复制后立即删除 Downloads 中的副本。
+dumper 启动时会在沙箱内对输出目录做一次写探测：`out/` 不可写时自动回退到
+`~/Downloads/wechat_dumper_out`（日志记一条 `warning: ... fell back to ...`）。
+此时把该目录里的结果复制到 `out/`，复制后删除其中的副本（`wechat_dumper_out/` 目录本身可保留）。
 
 不想注入时，也可以直接扫运行中 WeChat 的内存（需要关闭 SIP）：
 
@@ -134,8 +154,10 @@ dylib 内部并行使用两层挂钩：
 
 | 文件                          | 内容                                                                                 |
 | --------------------------- | ---------------------------------------------------------------------------------- |
-| `out/wechat_db_keys.json`          | `{"<salt>": "<32 字节 key 的 hex>", ..., "_account": "wxid_...", "_db_map": {"<salt>": ["db_storage/..."]}}`，key 仅包含通过页解密校验的项；`_account` 为账号 wxid，`_db_map` 标明每个 salt 对应的库路径（lldb 扫描两者为空） |
-| `out/xwechat_files/`        | 容器内全部 `.db` 及 `-wal`/`-shm`，保持账号目录下的相对路径（`db_storage/`、`login/` 等）；`.account` 记录账号 |
+| `out/wechat_db_keys.json`          | `{"<salt>": "<32 字节 key 的 hex>", ..., "_account": "wxid_...", "_account_dir": "wxid_...", "_db_map": {"<salt>": ["<account>/db_storage/..."]}}`，key 仅包含通过页解密校验的项；`_account` 取 `app_data/login/` 与 `xwechat_files/all_users/login/` 同名 `wxid_*` 目录的交集（无后缀），`_account_dir` 为实际数据目录名（如带 `_xxxx` 后缀），交集不唯一时回退到扫描路径推断；`_db_map` 标明每个 salt 对应的库相对路径（lldb 扫描均为空） |
+| `out/xwechat_files/`        | 容器内全部 `.db` 及 `-wal`/`-shm`，保留完整相对路径（`<account>/db_storage/...`、`all_users/login/<wxid>/key_info.db`），另镜像 `<account>/business/emoticon` |
+| `out/app_data/net/kvcomm/`  | 从 `Documents/app_data/net/kvcomm` 镜像（seed 文件名），与 `out/xwechat_files/` 同级，对应沙盒布局 |
+| `out/app_data/login/<wxid>/` | 从 `Documents/app_data/login/` 整体镜像（含 `key_info.dat`），与沙盒路径一致 |
 | `out/weixin-key-dumper.log` | 生命周期、挂钩命中与镜像统计，不写 key 本身                                                           |
 | `out/xwechat_files/**/<NAME>_decrypted.db` | `scripts/decrypt-dbs.sh` 就地导出的明文 SQLite（与加密库同目录，权限 600）；原加密库保持只读，解密只写新文件          |
 

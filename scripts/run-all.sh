@@ -1,17 +1,19 @@
 #!/usr/bin/env bash
 # 用法:   bash scripts/run-all.sh
 # 作用:   一键跑完：按需构建 dylib -> 按需准备 runtime 副本 -> 注入启动 -> 等待密钥与镜像稳定
-#         -> 结束副本 -> 回收沙箱回退的 ~/Downloads 产物 -> 校验 -> 按需解密为明文副本。
+#         -> 结束副本 -> 回收沙箱回退的 ~/Downloads/wechat_dumper_out 产物 -> 校验 -> 按需解密为明文副本。
 # 前置:   完全退出 WeChat（含 /Applications 原版）；需要本人账号登录时在提示后完成登录/开库。
 # 环境:   WAIT_SECONDS=900     最长等待时间
-#         QUIET_SECONDS=15     密钥落盘后需保持稳定的秒数
+#         QUIET_SECONDS=30     密钥落盘后需保持稳定的秒数
+#         IDLE_SECONDS=300     一个 key 都没抓到时，最多等这么久就判失败（避免空等满 WAIT_SECONDS）
 #         SKIP_BUILD=1         跳过 dylib 构建（默认按源文件新旧判断）
 #         SKIP_DECRYPT=1       跳过最后的解密步骤
 #         REBUILD_RUNTIME=1    强制重建 runtime 副本（默认按 WeChat 版本判断）
 #         WX_DUMP_DIR=<dir>    输出目录（默认 WeChatSqlcipherKeyDumper/out）
-# 产出:   <out>/wechat_db_keys.json、xwechat_files/、weixin-key-dumper.log，
+# 产出:   <out>/wechat_db_keys.json、xwechat_files/、app_data/、weixin-key-dumper.log，
 #         以及各库同目录的 <NAME>_decrypted.db。
-# 说明:   沙箱拒绝写 out/ 时 dumper 自动回退 ~/Downloads，本脚本负责回收并清理副本。
+#         xwechat_files/、app_data/ 与沙盒 Documents 同名同级。
+# 说明:   沙箱拒绝写 out/ 时 dumper 自动回退 ~/Downloads/wechat_dumper_out，本脚本负责回收并清理副本。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,10 +23,13 @@ APP="$ROOT/runtime/WeChat.app/Contents/MacOS/WeChat"
 DYLIB="$ROOT/build/weixin-key-dumper.dylib"
 SRC_APP="${WECHAT_APP:-/Applications/WeChat.app}"
 WAIT_SECONDS="${WAIT_SECONDS:-900}"
-QUIET_SECONDS="${QUIET_SECONDS:-15}"
-DL_JSON="$REAL_HOME/Downloads/wechat_db_keys.json"
-DL_LOG="$REAL_HOME/Downloads/weixin-key-dumper.log"
-DL_MIRROR="$REAL_HOME/Downloads/xwechat_files"
+QUIET_SECONDS="${QUIET_SECONDS:-30}"
+IDLE_SECONDS="${IDLE_SECONDS:-300}"
+DL_DIR="$REAL_HOME/Downloads/wechat_dumper_out"
+DL_JSON="$DL_DIR/wechat_db_keys.json"
+DL_LOG="$DL_DIR/weixin-key-dumper.log"
+DL_MIRROR="$DL_DIR/xwechat_files"
+DL_APP_DATA="$DL_DIR/app_data"
 PREV_JSON="$ROOT/build/prev-wechat_db_keys.json"
 
 PID=""
@@ -47,7 +52,7 @@ stop_copy() {
 
 on_interrupt() {
     say ""
-    say "已中止；未完成的产物保留在 $OUT 或 ~/Downloads。"
+    say "已中止；未完成的产物保留在 $OUT 或 $DL_DIR。"
     stop_copy
     exit 130
 }
@@ -96,12 +101,17 @@ cleanup_failed_downloads() {
     if [ -d "$DL_MIRROR" ] && [ "$(stat -f %m "$DL_MIRROR")" -ge "$((START - 1))" ]; then
         rm -rf "$DL_MIRROR"
     fi
+    if [ -d "$DL_APP_DATA" ] && [ "$(stat -f %m "$DL_APP_DATA")" -ge "$((START - 1))" ]; then
+        rm -rf "$DL_APP_DATA"
+    fi
 }
 
 dylib_stale() {
     [ -f "$DYLIB" ] || return 0
     local f
     for f in "$ROOT/src/weixin-key-dumper/weixin-key-dumper.c" \
+             "$ROOT/src/weixin-key-dumper/weixin-emoji-dumper.c" \
+             "$ROOT/src/weixin-key-dumper/weixin-emoji-dumper.h" \
              "$ROOT/src/weixin-key-dumper/fishhook.c" \
              "$ROOT/src/weixin-key-dumper/fishhook.h" \
              "$ROOT/src/weixin-key-dumper/build-dylib.sh"; do
@@ -183,7 +193,7 @@ fi
 START="$(date +%s)"
 
 say "[4/6] 注入启动副本"
-say "      日志: $OUT/weixin-key-dumper.log 或 ~/Downloads/weixin-key-dumper.log（沙箱回退）"
+say "      日志: $OUT/weixin-key-dumper.log 或 $DL_DIR/weixin-key-dumper.log（沙箱回退）"
 WX_DUMP_DIR="$OUT" DYLD_INSERT_LIBRARIES="$DYLIB" "$APP" > "$ROOT/build/run.out" 2>&1 &
 PID=$!
 sleep 2
@@ -201,6 +211,7 @@ KEY_PATH=""
 KEY_COUNT=0
 ACCOUNT=""
 TIMED_OUT=0
+IDLE_TIMEOUT=0
 
 while :; do
     NOW="$(date +%s)"
@@ -223,6 +234,10 @@ while :; do
         if [ "$STABLE" -ge "$QUIET_SECONDS" ] && mirror_ready; then
             break
         fi
+    elif [ "$ELAPSED" -ge "$IDLE_SECONDS" ]; then
+        # 到点了仍一个 key 都没抓到，多半没登录或没点开会话；可调大 IDLE_SECONDS 重试。
+        IDLE_TIMEOUT=1
+        break
     fi
 
     if [ $((NOW - LAST_REPORT)) -ge 10 ]; then
@@ -239,7 +254,10 @@ done
 stop_copy
 
 if [ -z "$KEY_PATH" ]; then
-    if [ "$TIMED_OUT" = "1" ]; then
+    if [ "$IDLE_TIMEOUT" = "1" ]; then
+        say "未捕获到任何密钥：已等待 ${IDLE_SECONDS}s。请确认已在副本中登录并点开一个会话后再试；"
+        say "若只是登录较慢，可加大 IDLE_SECONDS 后重试。副本已结束。"
+    elif [ "$TIMED_OUT" = "1" ]; then
         say "超时：${WAIT_SECONDS}s 内未捕获密钥。副本已结束，可加大 WAIT_SECONDS 后重试。"
     fi
     cleanup_failed_downloads
@@ -261,8 +279,15 @@ if [ "$SRC_DIR" != "$OUT" ]; then
         rm -rf "$OUT/xwechat_files"
         mv "$STAGE" "$OUT/xwechat_files"
     fi
+    if [ -d "$SRC_DIR/app_data" ]; then
+        STAGE="$OUT/.app_data.stage.$$"
+        rm -rf "$STAGE"
+        cp -R "$SRC_DIR/app_data" "$STAGE"
+        rm -rf "$OUT/app_data"
+        mv "$STAGE" "$OUT/app_data"
+    fi
     rm -f "$KEY_PATH" "$SRC_DIR/weixin-key-dumper.log"
-    rm -rf "$SRC_DIR/xwechat_files"
+    rm -rf "$SRC_DIR/xwechat_files" "$SRC_DIR/app_data"
 fi
 
 if [ -f "$PREV_JSON" ]; then

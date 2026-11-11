@@ -118,6 +118,7 @@ finish_output() {
     fi
     chmod 600 "$outtmp"
     mv -f "$outtmp" "$out"
+    rm -f "$outtmp-wal" "$outtmp-shm"
     if [ "$n" -lt 1 ]; then
         INFO="空库（0 表）"
     else
